@@ -25,7 +25,7 @@ prompt.extract_graph_prompt changes after the system loads, this does not seem t
 
 import asyncio
 from contextlib import aclosing
-from typing import Any, AsyncGenerator, Dict, Optional
+from typing import Any, AsyncGenerator, Dict, Optional, Tuple
 
 from hugegraph_llm.config import prompt
 from hugegraph_llm.models.llms.base import BaseLLM
@@ -61,6 +61,20 @@ class AnswerSynthesize:
         self._graph_vector_answer = graph_vector_answer
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        """同步入口：仅供同步路径调用（pycgraph node operator_schedule、Gradio 同步链）。
+
+        async 路径**禁止**调用本方法，必须改用 run_async；否则会触发
+        "Cannot run nested event loops" RuntimeError。
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError(
+                "AnswerSynthesize.run() called from a running event loop; use AnswerSynthesize.run_async() instead."
+            )
+
         context_head_str, context_tail_str = self.init_llm(context)
 
         if self._context_body is not None:
@@ -81,6 +95,26 @@ class AnswerSynthesize:
             )
         )
         return context
+
+    async def run_async(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        """异步入口：供 HTTP async 路径直接 await，不嵌套新建事件循环。"""
+        context_head_str, context_tail_str = self.init_llm(context)
+
+        if self._context_body is not None:
+            context_str = f"{context_head_str}\n{self._context_body}\n{context_tail_str}".strip("\n")
+
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            response = await self._llm.agenerate(prompt=final_prompt)
+            return {"answer": response}
+
+        graph_result_context, vector_result_context = self.handle_vector_graph(context)
+        return await self.async_generate(
+            context,
+            context_head_str,
+            context_tail_str,
+            vector_result_context,
+            graph_result_context,
+        )
 
     def init_llm(self, context):
         if self._llm is None:
@@ -111,15 +145,29 @@ class AnswerSynthesize:
             log.warning(graph_result_context)
         return graph_result_context, vector_result_context
 
-    async def run_streaming(self, context: Dict[str, Any]) -> AsyncGenerator[Dict[str, Any], None]:
+    async def run_streaming(self, context: Dict[str, Any]) -> AsyncGenerator[Tuple[str, str], None]:
+        """流式入口：yield ``(answer_type, token_delta)`` 元组。
+
+        与历史"反复 yield 累计 context"的语义不同——本接口由 P1-T2.5 改造，
+        delta 直传到 SSE adapter（见 ``api/chat_completion_adapter.py``）。
+        Gradio 等需要累计快照的调用方请用 ``accumulate(...)`` 适配 wrapper。
+        """
         context_head_str, context_tail_str = self.init_llm(context)
 
         if self._context_body is not None:
             context_str = f"{context_head_str}\n{self._context_body}\n{context_tail_str}".strip("\n")
 
             final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
-            response = self._llm.generate(prompt=final_prompt)
-            yield {"answer": response}
+            # Close the provider stream when the caller disconnects early.
+            stream = self._llm.agenerate_streaming(prompt=final_prompt)
+            try:
+                async for token in stream:
+                    if token:
+                        yield "raw_answer", token
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
             return
 
         graph_result_context, vector_result_context = self.handle_vector_graph(context)
@@ -129,8 +177,8 @@ class AnswerSynthesize:
                 context, context_head_str, context_tail_str, vector_result_context, graph_result_context
             )
         ) as stream:
-            async for updated_context in stream:
-                yield updated_context
+            async for answer_type, token in stream:
+                yield answer_type, token
 
     async def async_generate(
         self,
@@ -195,61 +243,82 @@ class AnswerSynthesize:
         context_tail_str: str,
         vector_result_context: str,
         graph_result_context: str,
-    ) -> AsyncGenerator[Dict[str, Any], None]:
-        # async_tasks stores the async tasks for different answer types
-        async_generators = []
-        auto_id = 0
+    ) -> AsyncGenerator[Tuple[str, str], None]:
+        """并发跑多路 LLM streaming，yield ``(answer_type, token_delta)`` 元组。
+
+        关键正确性约束（见 design.md §1.4 / requirements.md 1.4）：
+
+        1. 用 ``dict[Task, task_id]`` 维护"活跃" task；任意 task 完成（含
+           ``StopAsyncIteration``）后 **立即 pop**，再决定是否 schedule 下一个
+           ``anext``。**禁止**把已完成的 task 留在原位再传给 ``asyncio.wait()``——
+           那样它会立刻返回，造成 busy loop（CPU 100%），且 ``len`` 比对结束条件
+           会永远不达成或提前误判。
+        2. 循环条件改为"活跃集合非空"，不再用 ``len(stop) == len(async_tasks)``。
+        3. ``finally`` 中 cancel 所有 pending task + ``gather(return_exceptions=True)``
+           + ``aclose()`` 子 generator，配合需求 1.3 的 cancel 语义。
+        """
+        async_generators: list[AsyncGenerator[Tuple[int, str, str], None]] = []
+        target_keys: list[str] = []
+
         if self._raw_answer:
             final_prompt = self._question
-            async_generators.append(
-                self.__llm_generate_with_meta_info(task_id=auto_id, target_key="raw_answer", prompt=final_prompt)
-            )
-            auto_id += 1
-        if self._vector_only_answer:
-            context_str = f"{context_head_str}\n{vector_result_context}\n{context_tail_str}".strip("\n")
-
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            target_keys.append("raw_answer")
             async_generators.append(
                 self.__llm_generate_with_meta_info(
-                    task_id=auto_id, target_key="vector_only_answer", prompt=final_prompt
+                    task_id=len(target_keys) - 1,
+                    target_key="raw_answer",
+                    prompt=final_prompt,
                 )
             )
-            auto_id += 1
+        if self._vector_only_answer:
+            context_str = f"{context_head_str}\n{vector_result_context}\n{context_tail_str}".strip("\n")
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            target_keys.append("vector_only_answer")
+            async_generators.append(
+                self.__llm_generate_with_meta_info(
+                    task_id=len(target_keys) - 1,
+                    target_key="vector_only_answer",
+                    prompt=final_prompt,
+                )
+            )
         if self._graph_only_answer:
             context_str = f"{context_head_str}\n{graph_result_context}\n{context_tail_str}".strip("\n")
-
             final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            target_keys.append("graph_only_answer")
             async_generators.append(
-                self.__llm_generate_with_meta_info(task_id=auto_id, target_key="graph_only_answer", prompt=final_prompt)
+                self.__llm_generate_with_meta_info(
+                    task_id=len(target_keys) - 1,
+                    target_key="graph_only_answer",
+                    prompt=final_prompt,
+                )
             )
-            auto_id += 1
         if self._graph_vector_answer:
             context_body_str = f"{vector_result_context}\n{graph_result_context}"
             if context.get("graph_ratio", 0.5) < 0.5:
                 context_body_str = f"{graph_result_context}\n{vector_result_context}"
             context_str = f"{context_head_str}\n{context_body_str}\n{context_tail_str}".strip("\n")
-
             final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            target_keys.append("graph_vector_answer")
             async_generators.append(
                 self.__llm_generate_with_meta_info(
-                    task_id=auto_id, target_key="graph_vector_answer", prompt=final_prompt
+                    task_id=len(target_keys) - 1,
+                    target_key="graph_vector_answer",
+                    prompt=final_prompt,
                 )
             )
-            auto_id += 1
 
         ops = len(async_generators)
         context["call_count"] = context.get("call_count", 0) + ops
         if not async_generators:
             return
 
-        pending: Dict[asyncio.Task[tuple[int, str, str]], AsyncGenerator[tuple[int, str, str], None]] = {}
+        pending: Dict[asyncio.Task, AsyncGenerator[Tuple[int, str, str], None]] = {}
         try:
             for gen in async_generators:
                 pending[asyncio.create_task(anext(gen))] = gen
 
             while pending:
                 done, _ = await asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED)
-                yielded_token = False
                 for task in done:
                     gen = pending.pop(task)
                     try:
@@ -257,21 +326,17 @@ class AnswerSynthesize:
                     except StopAsyncIteration:
                         await gen.aclose()
                         continue
-                    context[target_key] = context.get(target_key, "") + token
-                    yielded_token = True
+                    # Re-arm before yielding so cancellation can find every live task.
                     pending[asyncio.create_task(anext(gen))] = gen
-                if yielded_token:
-                    yield context
+                    if token:
+                        yield target_key, token
         finally:
             for task in pending:
                 if not task.done():
                     task.cancel()
             if pending:
                 await asyncio.gather(*pending.keys(), return_exceptions=True)
-            close_results = await asyncio.gather(
-                *(gen.aclose() for gen in async_generators),
-                return_exceptions=True,
-            )
+            close_results = await asyncio.gather(*(gen.aclose() for gen in async_generators), return_exceptions=True)
             for close_result in close_results:
                 if isinstance(close_result, BaseException) and not isinstance(close_result, asyncio.CancelledError):
                     log.warning("Failed to close streaming generator cleanly: %s", close_result)

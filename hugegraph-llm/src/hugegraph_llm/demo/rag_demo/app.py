@@ -47,6 +47,7 @@ from hugegraph_llm.demo.rag_demo.text2gremlin_block import (
     gremlin_generate_selective,
 )
 from hugegraph_llm.demo.rag_demo.vector_graph_block import create_vector_graph_block
+from hugegraph_llm.middleware.middleware import UseTimeMiddleware
 from hugegraph_llm.resources.demo.css import CSS
 from hugegraph_llm.utils.log import log
 
@@ -169,6 +170,8 @@ def init_rag_ui() -> gr.Interface:
 
 def create_app():
     app = FastAPI(lifespan=lifespan, version=distribution_version("hugegraph-llm"))
+    # Preserve tracing for sync, async, and SSE routes.
+    app.add_middleware(UseTimeMiddleware)
     # Mounted prompts are read at startup; only explicit UI saves write them.
     api_auth, auth_enabled = create_api_router()
 

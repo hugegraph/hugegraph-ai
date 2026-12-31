@@ -41,6 +41,7 @@ python-client = ["hugegraph-python"]
 vermeer = ["vermeer-python-client"]
 dev = [
     "pytest>=9.2,<10",
+    "pytest-asyncio>=1.5,<2",
     "pytest-cov>=7.1,<8",
     "coverage[toml]>=7.17,<8",
     "ruff>=0.17.3",
@@ -163,6 +164,10 @@ ignore = [
 "ontogeny/tests/conftest.py" = ["E402"]  # sys.path setup precedes the imports it enables
 "hugegraph-ml/src/hugegraph_ml/examples/**/*.py" = ["T20"]
 "hugegraph-python-client/src/pyhugegraph/structure/*.py" = ["N802"]
+# CLI / probe / spike scripts intentionally use ``print`` for human-facing
+# stdout — they are tools, not library code.
+"scripts/**/*.py" = ["T20"]
+"spec/**/*.py" = ["T20"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["hugegraph_llm", "hugegraph_llm_sdk", "hugegraph_mcp", "hugegraph_python_client", "hugegraph_ml", "vermeer_python_client", "ontogeny"]

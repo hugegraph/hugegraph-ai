@@ -24,6 +24,7 @@ second time (duplicate LLM calls, doubled streaming output).
 """
 
 import asyncio
+import threading
 from contextlib import aclosing
 from typing import cast
 from unittest.mock import MagicMock
@@ -197,10 +198,10 @@ def test_schedule_stream_flow_early_close_propagates_to_retained_generator(reuse
         received = []
         async with aclosing(scheduler.schedule_stream_flow(FLOW_NAME)) as stream:
             async for chunk in stream:
-                received.append(chunk.get("raw_answer"))
+                received.append(chunk)
                 break
         # Verify cleanup happened inside the active loop before asyncio.run() teardown.
-        assert received == ["R1"]
+        assert received == [("raw_answer", "R1")]
         assert "raw_closed" in events
         assert "vector_cancelled" in events
         assert "vector_closed" in events
@@ -214,3 +215,177 @@ def test_schedule_stream_flow_early_close_propagates_to_retained_generator(reuse
     else:
         manager.add.assert_called_once_with(pipeline)
         assert manager.release.call_count == 0
+
+
+@pytest.mark.parametrize("reuse_pipeline", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_cancel_waits_for_pipeline_thread_before_returning_to_pool(reuse_pipeline, streaming):
+    started = threading.Event()
+    finish = threading.Event()
+    completed = threading.Event()
+    scheduler, manager, pipeline, _flow = _make_scheduler_no_reusable_pipeline()
+    manager.fetch.return_value = pipeline if reuse_pipeline else None
+
+    def run_pipeline():
+        started.set()
+        try:
+            if not finish.wait(timeout=3):
+                raise TimeoutError("test did not release pipeline")
+            return _ok_status()
+        finally:
+            completed.set()
+
+    pipeline.run.side_effect = run_pipeline
+
+    async def run():
+        stream = scheduler.schedule_stream_flow(FLOW_NAME) if streaming else None
+        request = asyncio.create_task(anext(stream) if streaming else scheduler.schedule_flow_async(FLOW_NAME))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            request.cancel()
+            await asyncio.sleep(0)
+            request.cancel()  # A second disconnect must not release a running pipeline either.
+            await asyncio.sleep(0)
+            assert not request.done()
+            manager.add.assert_not_called()
+            manager.release.assert_not_called()
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, timeout=2)
+            assert completed.is_set()
+            if reuse_pipeline:
+                manager.release.assert_called_once_with(pipeline)
+                manager.add.assert_not_called()
+            else:
+                manager.add.assert_called_once_with(pipeline)
+                manager.release.assert_not_called()
+        finally:
+            finish.set()
+            if stream is not None:
+                await stream.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_closing_after_warning_closes_retained_stream_before_loop_exit():
+    closed = asyncio.Event()
+
+    async def provider():
+        try:
+            yield ("raw_answer", "prestarted")
+            yield ("raw_answer", "next")
+        finally:
+            closed.set()
+
+    class _WarningFlow(BaseFlow):
+        def prepare(self, prepared_input, **kwargs):
+            pass
+
+        def build_flow(self, **kwargs):
+            pass
+
+        def post_deal(self, **kwargs):
+            pass
+
+    state = WkFlowState()
+    state.setup()
+    state.switch_to_bleu = True
+    state.stream_generator = provider()
+    assert await anext(state.stream_generator) == ("raw_answer", "prestarted")
+    pipeline = MagicMock()
+    pipeline.getGParamWithNoEmpty.return_value = state
+
+    stream = _WarningFlow().post_deal_stream(pipeline)
+    warning = await anext(stream)
+    assert warning["switch_to_bleu"] is True
+    await stream.aclose()
+    assert closed.is_set()
+    assert state.stream_generator is None
+
+
+@pytest.mark.parametrize("reuse_pipeline", [False, True])
+def test_repeated_cancellation_waits_for_provider_cleanup_before_pool_reuse(reuse_pipeline):
+    async def run():
+        waiting_for_token = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        cleanup_gate = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+        received = []
+
+        async def provider():
+            try:
+                yield "raw_answer", "first"
+                waiting_for_token.set()
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await cleanup_gate.wait()
+                cleanup_finished.set()
+
+        wk_input = WkFlowInput()
+        wk_state = WkFlowState()
+        wk_state.setup()
+        pipeline = MagicMock()
+        pipeline.init.return_value = _ok_status()
+
+        def run_pipeline():
+            wk_state.stream_generator = provider()
+            return _ok_status()
+
+        pipeline.run.side_effect = run_pipeline
+        pipeline.getGParamWithNoEmpty.side_effect = lambda name: wk_input if name == "wkflow_input" else wk_state
+
+        class StreamingFlow(BaseFlow):
+            def prepare(self, prepared_input, **kwargs):
+                pass
+
+            def build_flow(self, **kwargs):
+                return pipeline
+
+            def post_deal(self, **kwargs):
+                return {}
+
+        manager = MagicMock()
+        manager.fetch.return_value = pipeline if reuse_pipeline else None
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.pipeline_pool = {FLOW_NAME: {"manager": manager, "flow": StreamingFlow()}}
+
+        async def consume():
+            async for chunk in scheduler.schedule_stream_flow(FLOW_NAME):
+                received.append(chunk)
+
+        task = asyncio.create_task(consume())
+        try:
+            await asyncio.wait_for(waiting_for_token.wait(), timeout=2)
+            assert received == [("raw_answer", "first")]
+            task.cancel()
+            await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not cleanup_finished.is_set()
+            assert not task.done()
+            assert wk_state.stream_generator is not None
+            manager.add.assert_not_called()
+            manager.release.assert_not_called()
+
+            cleanup_gate.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+            assert cleanup_finished.is_set()
+            assert wk_state.stream_generator is None
+            if reuse_pipeline:
+                manager.release.assert_called_once_with(pipeline)
+                manager.add.assert_not_called()
+            else:
+                manager.add.assert_called_once_with(pipeline)
+                manager.release.assert_not_called()
+        finally:
+            cleanup_gate.set()
+            if not task.done():
+                try:
+                    await asyncio.wait_for(task, timeout=2)
+                except asyncio.CancelledError:
+                    pass
+
+    asyncio.run(run())

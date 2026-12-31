@@ -23,12 +23,14 @@ import sys
 import textwrap
 from contextlib import contextmanager
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 
 from hugegraph_llm.config import huge_settings
 from hugegraph_llm.utils import hugegraph_utils
+from hugegraph_llm.utils import hugegraph_utils as hu
 from hugegraph_llm.utils.hugegraph_utils import get_hg_client
 
 
@@ -245,3 +247,121 @@ def test_backup_flow_writes_native_schema_and_cleans_only_reused_directory(tmp_p
     assert json.loads((current / "edges.json").read_text(encoding="utf-8"))[0]["outV"] == "alice"
     assert not (current / "schema.groovy").exists()
     assert (historical / "schema.groovy").read_text(encoding="utf-8") == "historic"
+
+
+@pytest.mark.asyncio
+async def test_acheck_graph_db_connection_returns_true_on_200():
+    response = MagicMock()
+    response.status_code = 200
+    client = MagicMock()
+    client.get = AsyncMock(return_value=response)
+    with patch("hugegraph_llm.utils.hugegraph_utils.runtime.get_http_client", return_value=client):
+        ok = await hu.acheck_graph_db_connection("http://h:8080", "g", "u", "p", "")
+    assert ok is True
+    client.get.assert_awaited_once()
+    args, _ = client.get.call_args
+    assert args[0] == "http://h:8080/graphs/g/schema"
+
+
+@pytest.mark.asyncio
+async def test_acheck_graph_db_connection_uses_graphspace_when_set():
+    response = MagicMock()
+    response.status_code = 200
+    client = MagicMock()
+    client.get = AsyncMock(return_value=response)
+    with patch("hugegraph_llm.utils.hugegraph_utils.runtime.get_http_client", return_value=client):
+        await hu.acheck_graph_db_connection("http://h:8080", "g", "u", "p", "myspace")
+    args, _ = client.get.call_args
+    assert args[0] == "http://h:8080/graphspaces/myspace/graphs/g/schema"
+
+
+@pytest.mark.asyncio
+async def test_acheck_graph_db_connection_returns_false_on_request_error():
+    client = MagicMock()
+    client.get = AsyncMock(side_effect=httpx.ConnectError("boom"))
+    with patch("hugegraph_llm.utils.hugegraph_utils.runtime.get_http_client", return_value=client):
+        ok = await hu.acheck_graph_db_connection("http://h:8080", "g", "u", "p", "")
+    assert ok is False
+
+
+def test_check_graph_db_connection_sync_uses_oneshot_client():
+    response = MagicMock()
+    response.status_code = 200
+    inst = MagicMock()
+    inst.get.return_value = response
+    inst.__enter__ = MagicMock(return_value=inst)
+    inst.__exit__ = MagicMock(return_value=False)
+    with patch("hugegraph_llm.utils.hugegraph_utils.httpx.Client", return_value=inst):
+        ok = hu.check_graph_db_connection("http://h:8080", "g", "u", "p", "")
+    assert ok is True
+
+
+def test_run_gremlin_query_calls_pyhugeclient_directly():
+    fake_gremlin = MagicMock()
+    fake_gremlin.exec.return_value = {"data": [1, 2]}
+    fake_client = MagicMock()
+    fake_client.gremlin.return_value = fake_gremlin
+    with patch("hugegraph_llm.utils.hugegraph_utils.get_hg_client", return_value=fake_client):
+        out = hu.run_gremlin_query("g.V().limit(1)", fmt=False)
+    assert out == {"data": [1, 2]}
+    fake_gremlin.exec.assert_called_once_with("g.V().limit(1)")
+
+
+@pytest.mark.asyncio
+async def test_arun_gremlin_query_pushes_to_thread():
+    fake_gremlin = MagicMock()
+    fake_gremlin.exec.return_value = {"data": [42]}
+    fake_client = MagicMock()
+    fake_client.gremlin.return_value = fake_gremlin
+    with patch("hugegraph_llm.utils.hugegraph_utils.get_hg_client", return_value=fake_client):
+        out = await hu.arun_gremlin_query("g.V().count()", fmt=False)
+    assert out == {"data": [42]}
+
+
+@pytest.mark.asyncio
+async def test_arun_gremlin_query_uses_validated_connection_off_event_loop(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(huge_settings, "graph_url", "http://127.0.0.1:8080")
+    caller_thread = threading.get_ident()
+    execution_threads = []
+    client = Mock()
+
+    def execute(query):
+        execution_threads.append(threading.get_ident())
+        assert query == "g.V().count()"
+        return {"data": [42]}
+
+    client.gremlin.return_value.exec.side_effect = execute
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(hugegraph_utils, "PyHugeClient", factory)
+    connection = {
+        "url": "http://127.0.0.1:8080/",
+        "graph": "hugegraph",
+        "user": "admin",
+        "pwd": "secret",
+        "graphspace": None,
+    }
+
+    assert await hu.arun_gremlin_query("g.V().count()", fmt=False, connection=connection) == {"data": [42]}
+    assert factory.call_args.kwargs["url"] == "http://127.0.0.1:8080"
+    assert len(execution_threads) == 1
+    assert execution_threads[0] != caller_thread
+
+
+@pytest.mark.asyncio
+async def test_arun_gremlin_query_rejects_other_graph_url(monkeypatch):
+    monkeypatch.setattr(huge_settings, "graph_url", "http://127.0.0.1:8080")
+    factory = Mock()
+    monkeypatch.setattr(hugegraph_utils, "PyHugeClient", factory)
+    connection = {
+        "url": "http://example.com:8080",
+        "graph": "hugegraph",
+        "user": "admin",
+        "pwd": "secret",
+        "graphspace": None,
+    }
+
+    with pytest.raises(ValueError, match="must match the configured"):
+        await hu.arun_gremlin_query("g.V().count()", fmt=False, connection=connection)
+    factory.assert_not_called()

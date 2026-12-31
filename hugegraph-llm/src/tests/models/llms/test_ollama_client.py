@@ -222,5 +222,42 @@ class TestOllamaClientExternalService(unittest.TestCase):
         )
 
 
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_async_stream_closes_provider_on_disconnect(cancel_pending):
+    async def run():
+        closed = asyncio.Event()
+        waiting = asyncio.Event()
+        callback_tokens = []
+
+        async def provider_stream():
+            try:
+                yield {"message": {"content": "first"}}
+                waiting.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        client = OllamaClient.__new__(OllamaClient)
+        client.model = "llama3"
+        client.raise_on_truncation = False
+        client.async_client = MagicMock()
+        client.async_client.chat = AsyncMock(return_value=provider_stream())
+        stream = client.agenerate_streaming(prompt="test", on_token_callback=callback_tokens.append)
+        assert await anext(stream) == "first"
+        assert callback_tokens == ["first"]
+        if cancel_pending:
+            pending = asyncio.create_task(anext(stream))
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            await stream.aclose()
+        # This must be true before loop shutdown, not just after asyncio.run().
+        assert closed.is_set()
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

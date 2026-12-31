@@ -84,21 +84,15 @@ def test_async_streaming_uneven_streams_do_not_busy_loop():
     context: Dict[str, object] = {"query": "test?", "vector_result": ["fact"], "graph_result": ["edge"]}
 
     async def _collect():
-        snapshots = []
-        async for item in op.run_streaming(context):
-            snapshots.append((item.get("raw_answer"), item.get("vector_only_answer"), item.get("graph_only_answer")))
-        return snapshots
+        return [item async for item in op.run_streaming(context)]
 
     snapshots = asyncio.run(asyncio.wait_for(_collect(), timeout=2.0))
 
     assert snapshots == [
-        ("R1", None, None),
-        ("R1", "V1", None),
-        ("R1", "V1V2", None),
+        ("raw_answer", "R1"),
+        ("vector_only_answer", "V1"),
+        ("vector_only_answer", "V2"),
     ]
-    assert context["raw_answer"] == "R1"
-    assert context["vector_only_answer"] == "V1V2"
-    assert "graph_only_answer" not in context
     assert context["call_count"] == 3
 
 
@@ -120,17 +114,14 @@ def test_async_streaming_all_modes_and_graph_ratio_order():
     }
 
     async def _collect():
-        count = 0
-        async for _ in op.run_streaming(context):
-            count += 1
-        return count
+        return [item async for item in op.run_streaming(context)]
 
-    chunk_count = asyncio.run(asyncio.wait_for(_collect(), timeout=2.0))
+    chunks = asyncio.run(asyncio.wait_for(_collect(), timeout=2.0))
 
-    assert 1 <= chunk_count <= 5  # Total tokens across streams; simultaneous ready tokens batch cleanly
-    assert context["raw_answer"] == "R1"
-    assert context["vector_only_answer"] == "V1V2"
-    assert context["graph_vector_answer"] == "GV1GV2"
+    assert len(chunks) == 5
+    assert [token for key, token in chunks if key == "raw_answer"] == ["R1"]
+    assert [token for key, token in chunks if key == "vector_only_answer"] == ["V1", "V2"]
+    assert [token for key, token in chunks if key == "graph_vector_answer"] == ["GV1", "GV2"]
     assert context["call_count"] == 4
 
     gv_prompts = [p for p in llm.prompts if "Phrases related to the query:" in p and "Knowledge" in p]
@@ -232,7 +223,7 @@ def test_async_streaming_early_close_cancels_pending_and_closes_generators():
         received = []
         async with aclosing(op.run_streaming(context)) as stream:
             async for item in stream:
-                received.append(item.get("raw_answer"))
+                received.append(item[1])
                 break
         assert "raw_closed" in events
         assert "vector_cancelled" in events
@@ -273,8 +264,58 @@ def test_async_streaming_supports_bare_async_iterator_without_aclose():
     context: Dict[str, object] = {"query": "test?"}
 
     async def _collect():
-        return [dict(item) async for item in op.run_streaming(context)]
+        return [item async for item in op.run_streaming(context)]
 
     chunks = asyncio.run(asyncio.wait_for(_collect(), timeout=2.0))
 
-    assert [c["raw_answer"] for c in chunks] == ["hello ", "hello world"]
+    assert chunks == [("raw_answer", "hello "), ("raw_answer", "world")]
+
+
+def test_context_body_early_close_closes_provider_in_running_loop():
+    closed = asyncio.Event()
+
+    class _ContextLLM:
+        async def agenerate_streaming(self, prompt: str):
+            try:
+                yield "first"
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    op = AnswerSynthesize(llm=cast(BaseLLM, _ContextLLM()), question="test?", context_body="facts")
+
+    async def _run():
+        async with aclosing(op.run_streaming({"query": "test?"})) as stream:
+            assert await anext(stream) == ("raw_answer", "first")
+        assert closed.is_set()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=2.0))
+
+
+def test_cancelling_wait_closes_every_provider_before_loop_exit():
+    started = {"raw": asyncio.Event(), "vector": asyncio.Event()}
+    closed = {"raw": asyncio.Event(), "vector": asyncio.Event()}
+
+    class _BlockingLLM:
+        async def agenerate_streaming(self, prompt: str):
+            kind = "vector" if "Phrases related to the query:" in prompt else "raw"
+            try:
+                started[kind].set()
+                await asyncio.Event().wait()
+                yield "unreachable"
+            finally:
+                closed[kind].set()
+
+    op = AnswerSynthesize(llm=cast(BaseLLM, _BlockingLLM()), question="test?", raw_answer=True, vector_only_answer=True)
+
+    async def _run():
+        stream = op.run_streaming({"query": "test?", "vector_result": ["fact"]})
+        task = asyncio.create_task(anext(stream))
+        await asyncio.gather(*(event.wait() for event in started.values()))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert all(event.is_set() for event in closed.values())
+        await stream.aclose()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=2.0))

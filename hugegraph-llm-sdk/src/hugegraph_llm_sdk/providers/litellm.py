@@ -31,6 +31,7 @@ from tenacity import (
 
 from hugegraph_llm_sdk.errors import LLMOutputTruncatedError
 from hugegraph_llm_sdk.providers._diagnostics import token_usage
+from hugegraph_llm_sdk.providers._streams import close_async_stream
 
 log = logging.getLogger(__name__)
 
@@ -182,16 +183,19 @@ class LiteLLMClient:
                 base_url=self.api_base,
                 stream=True,
             )
-            async for chunk in response:
-                if not chunk.choices:
-                    log.debug("Received empty choices in streaming chunk")
-                    continue
-                if self.raise_on_truncation and chunk.choices[0].finish_reason == "length":
-                    raise LLMOutputTruncatedError()
-                if chunk.choices[0].delta.content:
-                    if on_token_callback:
-                        on_token_callback(chunk)
-                    yield chunk.choices[0].delta.content
+            try:
+                async for chunk in response:
+                    if not chunk.choices:
+                        log.debug("Received empty choices in streaming chunk")
+                        continue
+                    if self.raise_on_truncation and chunk.choices[0].finish_reason == "length":
+                        raise LLMOutputTruncatedError()
+                    if chunk.choices[0].delta.content:
+                        if on_token_callback:
+                            on_token_callback(chunk)
+                        yield chunk.choices[0].delta.content
+            finally:
+                await close_async_stream(response)
         except (RateLimitError, BudgetExceededError, APIError) as e:
             log.error("Async streaming LiteLLM call failed (%s)", type(e).__name__)
             raise

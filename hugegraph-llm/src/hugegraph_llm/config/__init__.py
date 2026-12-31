@@ -23,6 +23,7 @@ __all__ = [
     "resource_path",
     "resource_file",
     "index_settings",
+    "async_settings",
     "runtime_config_lock",
     "snapshot_llm_settings",
 ]
@@ -30,6 +31,7 @@ __all__ = [
 import threading
 
 from .admin_config import AdminConfig
+from .async_config import AsyncConfig
 from .hugegraph_config import HugeGraphConfig
 from .index_config import IndexConfig
 from .llm_config import LLMConfig
@@ -45,6 +47,7 @@ prompt.ensure_yaml_file_exists()
 huge_settings = HugeGraphConfig()
 admin_settings = AdminConfig()
 index_settings = IndexConfig()
+async_settings = AsyncConfig()
 # Shared by configuration transactions, graph runtime operations, and reviewed
 # extraction snapshots. Model inference in reviewed extraction does not hold it.
 runtime_config_lock = threading.RLock()

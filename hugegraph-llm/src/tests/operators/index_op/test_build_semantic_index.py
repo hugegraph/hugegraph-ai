@@ -174,7 +174,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
             context = {"vertices": ["label1:vertex3", "label2:vertex4"]}
 
             # Run the builder
-            with patch('asyncio.run', return_value=[[0.1, 0.2], [0.3, 0.4]]):
+            with patch("asyncio.run", return_value=[[0.1, 0.2], [0.3, 0.4]]):
                 result = builder.run(context)
 
             # Check if the context is updated correctly
@@ -206,7 +206,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
             context = {"vertices": ["vertex3", "vertex4"]}
 
             # Run the builder
-            with patch('asyncio.run', return_value=[[0.1, 0.2], [0.3, 0.4]]):
+            with patch("asyncio.run", return_value=[[0.1, 0.2], [0.3, 0.4]]):
                 result = builder.run(context)
 
             # Check if the context is updated correctly

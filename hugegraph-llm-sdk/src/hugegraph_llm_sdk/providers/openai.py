@@ -32,6 +32,7 @@ from tenacity import (
 
 from hugegraph_llm_sdk.errors import LLMOutputTruncatedError
 from hugegraph_llm_sdk.providers._diagnostics import token_usage
+from hugegraph_llm_sdk.providers._streams import close_async_stream
 
 log = logging.getLogger(__name__)
 
@@ -239,19 +240,22 @@ class OpenAIClient:
                 messages=messages,
                 stream=True,
             )
-            async for chunk in completions:
-                if not chunk.choices:
-                    log.debug("Received empty choices in streaming chunk")
-                    continue
-                if self.raise_on_truncation and chunk.choices[0].finish_reason == "length":
-                    raise LLMOutputTruncatedError()
-                delta = chunk.choices[0].delta
-                if delta.content:
-                    token = delta.content
-                    if on_token_callback:
-                        on_token_callback(token)
-                    yield token
-        # catch context length / do not retry
+            try:
+                async for chunk in completions:
+                    if not chunk.choices:
+                        log.debug("Received empty choices in streaming chunk")
+                        continue
+                    if self.raise_on_truncation and chunk.choices[0].finish_reason == "length":
+                        raise LLMOutputTruncatedError()
+                    delta = chunk.choices[0].delta
+                    if delta.content:
+                        token = delta.content
+                        if on_token_callback:
+                            on_token_callback(token)
+                        yield token
+            # catch context length / do not retry
+            finally:
+                await close_async_stream(completions)
         except openai.BadRequestError as e:
             if self.raise_on_truncation:
                 raise

@@ -192,5 +192,5 @@ class TestBuildGremlinExampleIndex(unittest.TestCase):
         self.assertEqual(context["embed_dim"], 3)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()
